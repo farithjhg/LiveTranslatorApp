@@ -1,0 +1,7 @@
+{
+  "name": "Gemini Live Translator",
+  "description": "A real-time voice-to-voice translation app powered by Gemini 2.5 Flash Native Audio. Speak naturally and get instant spoken translations in multiple languages.",
+  "requestFramePermissions": [
+    "microphone"
+  ]
+}
