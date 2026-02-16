@@ -4,6 +4,9 @@ export interface TranscriptionEntry {
   type: 'user' | 'model';
   text: string;
   timestamp: Date;
+  isPartial?: boolean; // True for in-progress transcriptions
+  status?: 'pending' | 'success' | 'error';
+  originalText?: string; // Original text to translate (for model entries)
 }
 
 export interface Language {

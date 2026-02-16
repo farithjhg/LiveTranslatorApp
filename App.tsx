@@ -12,7 +12,11 @@ const App: React.FC = () => {
   const [sourceLang, setSourceLang] = useState('en-US');
   const [targetLang, setTargetLang] = useState('es-ES');
   const [transcriptions, setTranscriptions] = useState<TranscriptionEntry[]>([]);
+  const [partialUserText, setPartialUserText] = useState('');
+  const [partialModelText, setPartialModelText] = useState('');
   const [isAiSpeaking, setIsAiSpeaking] = useState(false);
+  const [audioChunksReceived, setAudioChunksReceived] = useState(0);
+  const [audioChunksPlaying, setAudioChunksPlaying] = useState(0);
   const [status, setStatus] = useState<'idle' | 'connecting' | 'connected' | 'error'>('idle');
 
   const sessionRef = useRef<any>(null);
@@ -25,53 +29,218 @@ const App: React.FC = () => {
 
   const currentInputTranscription = useRef('');
   const currentOutputTranscription = useRef('');
+  const lastSegmentationTime = useRef(Date.now());
+  const translationAbortControllerRef = useRef<AbortController | null>(null);
 
-  const stopSession = useCallback(() => {
+  // Helper for generating unique IDs
+  const generateId = (prefix: string) => `${prefix}-${Date.now()}-${Math.random().toString(36).substr(2, 9)}`;
+
+  const commitTurnChunk = useCallback((userText: string, modelText: string) => {
+    if (!userText.trim()) return;
+
+    const userEntryId = generateId('user-chunk');
+    const modelEntryId = generateId('model-chunk');
+
+    setTranscriptions(prev => [
+      ...prev,
+      {
+        id: userEntryId,
+        type: 'user',
+        text: userText,
+        timestamp: new Date(),
+        isPartial: false,
+        status: 'success'
+      },
+      {
+        id: modelEntryId,
+        type: 'model',
+        text: modelText || '(Translating chunk...)',
+        timestamp: new Date(),
+        isPartial: false,
+        status: modelText ? 'success' : 'pending',
+        originalText: userText
+      }
+    ]);
+
+    // Reset accumulators for the next segment
+    currentInputTranscription.current = '';
+    currentOutputTranscription.current = '';
+    setPartialUserText('');
+    setPartialModelText('');
+    lastSegmentationTime.current = Date.now();
+  }, []);
+
+  const retryTranslation = useCallback(async (id: string) => {
+    const entry = transcriptions.find(t => t.id === id);
+    if (!entry || !entry.originalText) return;
+
+    // Reset entry to pending state
+    setTranscriptions(prev => prev.map(t =>
+      t.id === id ? { ...t, text: 'Translating...', status: 'pending', isPartial: true } : t
+    ));
+
+    try {
+      const apiKey = process.env.REACT_APP_API_KEY || process.env.API_KEY || '';
+      const ai = new GoogleGenAI({ apiKey });
+
+      const srcName = SUPPORTED_LANGUAGES.find(l => l.code === sourceLang)?.name || 'Source';
+      const targetName = SUPPORTED_LANGUAGES.find(l => l.code === targetLang)?.name || 'Target';
+
+      const prompt = `You are a translator between ${srcName} and ${targetName}. 
+      If the text is in ${srcName}, translate it to ${targetName}.
+      If the text is in ${targetName}, translate it to ${srcName}.
+      Output ONLY the translation.
+      
+      Text: ${entry.originalText}`;
+
+      const response = await ai.models.generateContent({
+        model: "gemini-2.5-flash",
+        contents: [{ role: "user", parts: [{ text: prompt }] }],
+        config: { responseMimeType: "text/plain" }
+      });
+
+      const translatedText = response.candidates?.[0]?.content?.parts?.[0]?.text;
+
+      if (translatedText) {
+        setTranscriptions(prev => prev.map(t =>
+          t.id === id ? { ...t, text: translatedText, status: 'success', isPartial: false } : t
+        ));
+      } else {
+        setTranscriptions(prev => prev.map(t =>
+          t.id === id ? { ...t, text: 'Translation failed. Please try again.', status: 'error', isPartial: false } : t
+        ));
+      }
+    } catch (err: any) {
+      console.error("Retry translation failed:", err);
+      const errorMessage = err?.message || String(err);
+      setTranscriptions(prev => prev.map(t =>
+        t.id === id ? { ...t, text: `Error: ${errorMessage.substring(0, 50)}...`, status: 'error', isPartial: false } : t
+      ));
+    }
+  }, [transcriptions, sourceLang, targetLang]);
+
+  const cleanup = useCallback(() => {
+    // 1. Abort pending translations
+    if (translationAbortControllerRef.current) {
+      translationAbortControllerRef.current.abort();
+      translationAbortControllerRef.current = null;
+    }
+
+    // 2. Close session
     if (sessionRef.current) {
-      sessionRef.current.close();
+      try {
+        sessionRef.current.close();
+      } catch (e) { }
       sessionRef.current = null;
     }
+
+    // 3. Stop microphone tracks
     if (streamRef.current) {
-      streamRef.current.getTracks().forEach(track => track.stop());
+      streamRef.current.getTracks().forEach(track => {
+        try {
+          track.stop();
+        } catch (e) { }
+      });
       streamRef.current = null;
     }
+
+    // 4. Disconnect script processor
     if (scriptProcessorRef.current) {
-      scriptProcessorRef.current.disconnect();
+      try {
+        scriptProcessorRef.current.disconnect();
+      } catch (e) { }
       scriptProcessorRef.current = null;
     }
-    if (audioContextInRef.current) {
-      audioContextInRef.current.close();
-      audioContextInRef.current = null;
-    }
-    sourcesRef.current.forEach(s => s.stop());
+
+    // 5. Close audio contexts properly
+    const closeContext = (ctxRef: React.MutableRefObject<AudioContext | null>) => {
+      if (ctxRef.current && ctxRef.current.state !== 'closed') {
+        try {
+          ctxRef.current.close().catch(() => { });
+        } catch (e) { }
+        ctxRef.current = null;
+      }
+    };
+
+    closeContext(audioContextInRef);
+    closeContext(audioContextOutRef);
+
+    // 6. Stop all playing audio nodes
+    sourcesRef.current.forEach(s => {
+      try {
+        s.stop();
+      } catch (e) { }
+    });
     sourcesRef.current.clear();
+
     setIsRecording(false);
     setStatus('idle');
+    setAudioChunksReceived(0);
+    setAudioChunksPlaying(0);
   }, []);
+
+  const stopSession = useCallback(() => {
+    cleanup();
+  }, [cleanup]);
+
+  useEffect(() => {
+    // Cleanup on unmount
+    return () => cleanup();
+  }, [cleanup]);
 
   const startSession = useCallback(async () => {
     try {
+      const apiKey = process.env.REACT_APP_API_KEY || process.env.API_KEY || '';
+      if (!apiKey || apiKey === 'your_google_api_key_here') {
+        alert('Missing API Key. Please configure REACT_APP_API_KEY in your .env file.');
+        setStatus('error');
+        return;
+      }
+
       setStatus('connecting');
-      const ai = new GoogleGenAI({ apiKey: process.env.API_KEY || '' });
+      const ai = new GoogleGenAI({ apiKey });
 
       const srcName = SUPPORTED_LANGUAGES.find(l => l.code === sourceLang)?.name || 'Source';
       const targetName = SUPPORTED_LANGUAGES.find(l => l.code === targetLang)?.name || 'Target';
 
       const systemInstruction = `
-        You are a highly efficient real-time voice translator between ${srcName} and ${targetName}.
-        Guidelines:
-        1. If the user speaks in ${srcName}, immediately translate it to ${targetName}.
-        2. If the user speaks in ${targetName}, immediately translate it to ${srcName}.
-        3. Only speak the translation. Do not add conversational fillers, commentary, or say things like "The translation is...".
-        4. Maintain the speaker's tone, emotion, and register as closely as possible.
-        5. If the user's input is ambiguous, provide the most likely translation.
-        6. You are a tool for seamless communication.
+        You are an expert real-time simultaneous interpreter specializing in ${srcName} and ${targetName}.
+        
+        GOAL: Provide natural, fluid, and accurate translations for a live conversation.
+        
+        CORE PRINCIPLES:
+        1. NATURAL FLOW: Focus on complete thoughts and phrases. Use natural idioms and speech patterns.
+        2. NO COMMENTARY: Output ONLY the translated text. Do not explain, greet, or apologize.
+        3. BIDIRECTIONAL: 
+           - If user speaks ${srcName}, translate to ${targetName}.
+           - If user speaks ${targetName}, translate to ${srcName}.
+           - If unclear, default to ${targetName}.
+        4. VERBATIM MEANING: Maintain the same tone, intensity, and nuance (formal vs informal) as the speaker.
+        5. HANDLES FRAGMENTS: If someone is thinking (ums, ahs), wait for a meaningful phrase, but don't wait forever.
+        6. NO TRANSLATION NOTES: Do not use [brackets] or parenthetical explanations.
       `.trim();
 
-      audioContextInRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 16000 });
-      audioContextOutRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({ sampleRate: 24000 });
-      
-      const stream = await navigator.mediaDevices.getUserMedia({ audio: true });
+      // Optimized audio contexts with state checks
+      if (!audioContextInRef.current || audioContextInRef.current.state === 'closed') {
+        audioContextInRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({
+          sampleRate: 16000,
+          latencyHint: 'interactive'
+        });
+      }
+      if (!audioContextOutRef.current || audioContextOutRef.current.state === 'closed') {
+        audioContextOutRef.current = new (window.AudioContext || (window as any).webkitAudioContext)({
+          sampleRate: 24000,
+          latencyHint: 'interactive'
+        });
+      }
+
+      const stream = await navigator.mediaDevices.getUserMedia({
+        audio: {
+          echoCancellation: true,
+          noiseSuppression: true,
+          autoGainControl: true,
+        }
+      });
       streamRef.current = stream;
 
       const sessionPromise = ai.live.connect({
@@ -80,82 +249,208 @@ const App: React.FC = () => {
           onopen: () => {
             setStatus('connected');
             setIsRecording(true);
-            
-            const source = audioContextInRef.current!.createMediaStreamSource(stream);
-            const scriptProcessor = audioContextInRef.current!.createScriptProcessor(4096, 1, 1);
+
+            if (!audioContextInRef.current) return;
+            const source = audioContextInRef.current.createMediaStreamSource(stream);
+            const scriptProcessor = audioContextInRef.current.createScriptProcessor(2048, 1, 1);
             scriptProcessorRef.current = scriptProcessor;
+
+            // Chunk approach: Accumulate audio to improve performance
+            let audioBuffer: Float32Array[] = [];
+            let samplesAccumulated = 0;
+            const SEND_THRESHOLD = 2048; // ~128ms at 16kHz for better responsiveness
 
             scriptProcessor.onaudioprocess = (audioProcessingEvent) => {
               const inputData = audioProcessingEvent.inputBuffer.getChannelData(0);
-              const pcmBlob = createBlob(inputData);
-              sessionPromise.then((session) => {
-                session.sendRealtimeInput({ media: pcmBlob });
-              });
+
+              // Only accumulate if we are actually recording
+              audioBuffer.push(new Float32Array(inputData));
+              samplesAccumulated += inputData.length;
+
+              if (samplesAccumulated >= SEND_THRESHOLD) {
+                const merged = new Float32Array(samplesAccumulated);
+                let offset = 0;
+                for (const chunk of audioBuffer) {
+                  merged.set(chunk, offset);
+                  offset += chunk.length;
+                }
+
+                const pcmBlob = createBlob(merged);
+
+                // Use the promise to ensure we have the session instance
+                sessionPromise.then((session) => {
+                  if (session) {
+                    session.sendRealtimeInput({ media: pcmBlob });
+                  }
+                }).catch(err => {
+                  console.error("Failed to send audio chunk:", err);
+                });
+
+                audioBuffer = [];
+                samplesAccumulated = 0;
+              }
             };
 
             source.connect(scriptProcessor);
-            scriptProcessor.connect(audioContextInRef.current!.destination);
+            scriptProcessor.connect(audioContextInRef.current.destination);
           },
           onmessage: async (message: LiveServerMessage) => {
             // Handle Transcriptions
             if (message.serverContent?.outputTranscription) {
               currentOutputTranscription.current += message.serverContent.outputTranscription.text;
+              setPartialModelText(currentOutputTranscription.current);
             } else if (message.serverContent?.inputTranscription) {
               currentInputTranscription.current += message.serverContent.inputTranscription.text;
+              setPartialUserText(currentInputTranscription.current);
+
+              // Auto-Segmentation for presentations:
+              // If user talks for > 15 seconds without a break, create a transcript chunk
+              const now = Date.now();
+              if (now - lastSegmentationTime.current > 15000 && currentInputTranscription.current.length > 100) {
+                commitTurnChunk(currentInputTranscription.current, currentOutputTranscription.current);
+              }
             }
 
             if (message.serverContent?.turnComplete) {
               const userText = currentInputTranscription.current;
               const modelText = currentOutputTranscription.current;
-              
+
+              // Identify Conversation Source (User Input)
               if (userText.trim()) {
+                // Add USER entry immediately
                 setTranscriptions(prev => [...prev, {
-                  id: Math.random().toString(36).substr(2, 9),
+                  id: generateId('user'),
                   type: 'user',
                   text: userText,
-                  timestamp: new Date()
+                  timestamp: new Date(),
+                  isPartial: false,
+                  status: 'success'
                 }]);
+
+                const placeholderId = generateId('model');
+
+                // PRIORITIZE LIVE TRANSLATION (if available and not empty)
+                if (modelText.trim()) {
+                  setTranscriptions(prev => [...prev, {
+                    id: placeholderId,
+                    type: 'model',
+                    text: modelText,
+                    timestamp: new Date(),
+                    isPartial: false,
+                    status: 'success',
+                    originalText: userText
+                  }]);
+                } else {
+                  // ONLY FALLBACK TO EXPLICIT if live was empty
+                  setTranscriptions(prev => [...prev, {
+                    id: placeholderId,
+                    type: 'model',
+                    text: 'Translating...',
+                    timestamp: new Date(),
+                    isPartial: true,
+                    status: 'pending',
+                    originalText: userText
+                  }]);
+
+                  const performExplicitTranslation = async () => {
+                    translationAbortControllerRef.current = new AbortController();
+                    try {
+                      const prompt = `You are a translator between ${srcName} and ${targetName}. 
+                      If the text is in ${srcName}, translate it to ${targetName}.
+                      If the text is in ${targetName}, translate it to ${srcName}.
+                      Output ONLY the translation.
+                      
+                      Text: ${userText}`;
+
+                      const response = await ai.models.generateContent({
+                        model: "gemini-2.5-flash",
+                        contents: [{ role: "user", parts: [{ text: prompt }] }],
+                        config: { responseMimeType: "text/plain" }
+                      });
+
+                      if (translationAbortControllerRef.current.signal.aborted) return;
+
+                      const translatedText = response.candidates?.[0]?.content?.parts?.[0]?.text;
+
+                      if (translatedText) {
+                        setTranscriptions(prev => prev.map(t =>
+                          t.id === placeholderId
+                            ? { ...t, text: translatedText, status: 'success', isPartial: false }
+                            : t
+                        ));
+                      } else {
+                        setTranscriptions(prev => prev.map(t =>
+                          t.id === placeholderId
+                            ? { ...t, text: 'Translation unavailable', status: 'error', isPartial: false }
+                            : t
+                        ));
+                      }
+                    } catch (err: any) {
+                      if (err.name === 'AbortError') return;
+                      console.error("Translation service failed:", err);
+                      const errorMessage = err?.message || String(err);
+                      setTranscriptions(prev => prev.map(t =>
+                        t.id === placeholderId
+                          ? { ...t, text: `Error: ${errorMessage.substring(0, 50)}...`, status: 'error', isPartial: false }
+                          : t
+                      ));
+                    }
+                  };
+
+                  performExplicitTranslation();
+                }
               }
-              if (modelText.trim()) {
-                setTranscriptions(prev => [...prev, {
-                  id: Math.random().toString(36).substr(2, 9),
-                  type: 'model',
-                  text: modelText,
-                  timestamp: new Date()
-                }]);
-              }
+
+              // Clear partials
+              setPartialUserText('');
+              setPartialModelText('');
               currentInputTranscription.current = '';
               currentOutputTranscription.current = '';
             }
 
-            // Handle Audio Output
+            // Handle Audio Output - Live streaming with visual feedback
             const base64Audio = message.serverContent?.modelTurn?.parts[0]?.inlineData?.data;
             if (base64Audio) {
-              setIsAiSpeaking(true);
-              const outCtx = audioContextOutRef.current!;
-              nextStartTimeRef.current = Math.max(nextStartTimeRef.current, outCtx.currentTime);
-              
-              const audioBuffer = await decodeAudioData(
-                decode(base64Audio),
-                outCtx,
-                24000,
-                1
-              );
-
-              const sourceNode = outCtx.createBufferSource();
-              sourceNode.buffer = audioBuffer;
-              sourceNode.connect(outCtx.destination);
-              
-              sourceNode.addEventListener('ended', () => {
-                sourcesRef.current.delete(sourceNode);
-                if (sourcesRef.current.size === 0) {
-                  setIsAiSpeaking(false);
+              try {
+                const outCtx = audioContextOutRef.current;
+                if (!outCtx || outCtx.state === 'closed') {
+                  console.warn('Audio output context is closed or missing');
+                  return;
                 }
-              });
 
-              sourceNode.start(nextStartTimeRef.current);
-              nextStartTimeRef.current += audioBuffer.duration;
-              sourcesRef.current.add(sourceNode);
+                setIsAiSpeaking(true);
+                setAudioChunksReceived(prev => prev + 1);
+
+                nextStartTimeRef.current = Math.max(nextStartTimeRef.current, outCtx.currentTime);
+
+                const audioBuffer = await decodeAudioData(
+                  decode(base64Audio),
+                  outCtx,
+                  24000,
+                  1
+                );
+
+                const sourceNode = outCtx.createBufferSource();
+                sourceNode.buffer = audioBuffer;
+                sourceNode.connect(outCtx.destination);
+
+                sourceNode.addEventListener('ended', () => {
+                  sourcesRef.current.delete(sourceNode);
+                  setAudioChunksPlaying(prev => Math.max(0, prev - 1));
+                  if (sourcesRef.current.size === 0) {
+                    setIsAiSpeaking(false);
+                    setAudioChunksReceived(0);
+                    setAudioChunksPlaying(0);
+                  }
+                });
+
+                sourceNode.start(nextStartTimeRef.current);
+                setAudioChunksPlaying(prev => prev + 1);
+                nextStartTimeRef.current += audioBuffer.duration;
+                sourcesRef.current.add(sourceNode);
+              } catch (e) {
+                console.error("Audio playback error:", e);
+              }
             }
 
             if (message.serverContent?.interrupted) {
@@ -163,6 +458,8 @@ const App: React.FC = () => {
               sourcesRef.current.clear();
               nextStartTimeRef.current = 0;
               setIsAiSpeaking(false);
+              setAudioChunksReceived(0);
+              setAudioChunksPlaying(0);
             }
           },
           onerror: (e) => {
@@ -187,11 +484,18 @@ const App: React.FC = () => {
       });
 
       sessionRef.current = await sessionPromise;
-    } catch (err) {
+    } catch (err: any) {
       console.error('Failed to start session:', err);
+      const msg = err?.message || String(err);
+      if (msg.includes('mic') || msg.includes('Permission')) {
+        alert('Microphone permission denied. Please allow access to use the translator.');
+      } else {
+        alert(`Failed to start session: ${msg.substring(0, 100)}`);
+      }
       setStatus('error');
+      cleanup();
     }
-  }, [sourceLang, targetLang, stopSession]);
+  }, [sourceLang, targetLang, cleanup]);
 
   const toggleRecording = () => {
     if (isRecording) {
@@ -227,6 +531,18 @@ const App: React.FC = () => {
             <span className="text-xs text-slate-500">AI</span>
             <AudioVisualizer isActive={isAiSpeaking} type="output" />
           </div>
+          {/* Live Audio Streaming Indicator */}
+          {audioChunksReceived > 0 && (
+            <>
+              <div className="w-px h-4 bg-slate-700 mx-1"></div>
+              <div className="flex items-center gap-2">
+                <div className="flex h-2 w-2 rounded-full bg-green-500 animate-pulse"></div>
+                <span className="text-xs text-green-400 font-mono">
+                  {audioChunksPlaying}/{audioChunksReceived} chunks
+                </span>
+              </div>
+            </>
+          )}
         </div>
       </header>
 
@@ -247,11 +563,13 @@ const App: React.FC = () => {
               onClick={toggleRecording}
               disabled={status === 'connecting'}
               className={`
-                group relative flex items-center justify-center w-20 h-20 rounded-full transition-all duration-500
-                ${isRecording 
-                  ? 'bg-red-500 hover:bg-red-600 shadow-red-900/30' 
-                  : 'bg-blue-600 hover:bg-blue-700 shadow-blue-900/30'}
-                ${status === 'connecting' ? 'opacity-50 cursor-not-allowed' : 'shadow-2xl'}
+                group relative flex items-center justify-center w-20 h-20 rounded-full transition-all duration-300 transform
+                ${isRecording
+                  ? 'bg-red-500 hover:bg-red-600 shadow-red-900/30'
+                  : 'bg-blue-600 hover:bg-blue-700 shadow-blue-900/40'}
+                ${status === 'connecting'
+                  ? 'opacity-50 cursor-not-allowed scale-100'
+                  : 'shadow-2xl hover:scale-105 active:scale-95'}
               `}
             >
               {status === 'connecting' ? (
@@ -279,7 +597,13 @@ const App: React.FC = () => {
         </div>
 
         {/* Translation History */}
-        <TranscriptionLog entries={transcriptions} isRecording={isRecording} />
+        <TranscriptionLog
+          entries={transcriptions}
+          isRecording={isRecording}
+          partialUserText={partialUserText}
+          partialModelText={partialModelText}
+          onRetry={retryTranslation}
+        />
       </main>
 
       {/* Footer */}
